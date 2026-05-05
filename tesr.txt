@@ -1,1 +1,347 @@
-test
+"""
+AbuseIPDB IP Reputation Checker
+================================
+Reads IP addresses from CSV files in a folder, checks them against
+the AbuseIPDB API concurrently, and saves a color-coded Excel report.
+
+Usage:
+    python abuseipdb_checker.py --input ./logs --output ./reports --api-key YOUR_KEY
+    python abuseipdb_checker.py --input ./logs --output ./reports --api-key YOUR_KEY --sample 50 --max-age 30
+"""
+
+import os
+import re
+import random
+import logging
+import argparse
+import shutil
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from pathlib import Path
+from typing import Optional
+
+import requests
+import pandas as pd
+from openpyxl import Workbook
+from openpyxl.styles import PatternFill, Font, Alignment, Border, Side
+from openpyxl.utils import get_column_letter
+
+# ---------------------------------------------------------------------------
+# Logging
+# ---------------------------------------------------------------------------
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s  %(levelname)-8s  %(message)s",
+    datefmt="%H:%M:%S",
+)
+log = logging.getLogger(__name__)
+
+# ---------------------------------------------------------------------------
+# Constants
+# ---------------------------------------------------------------------------
+BASE_URL = "https://api.abuseipdb.com/api/v2/check"
+IP_PATTERN = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
+
+SCORE_COLORS = {
+    "low":    ("00C851", "Low (0–30)"),      # green
+    "medium": ("FFD700", "Medium (31–70)"),  # yellow-gold
+    "high":   ("FF6B35", "High (71–100)"),   # amber-orange
+}
+
+
+# ---------------------------------------------------------------------------
+# IP Extraction
+# ---------------------------------------------------------------------------
+
+def extract_ips_from_text(text: str) -> list[str]:
+    """Return all IPv4 addresses found in *text*."""
+    return IP_PATTERN.findall(str(text))
+
+
+def collect_ips_from_folder(folder: Path) -> list[str]:
+    """
+    Read every CSV in *folder*, extract IPs from every cell in every row,
+    and return a deduplicated list.
+    """
+    seen: set[str] = set()
+    csv_files = list(folder.glob("*.csv"))
+
+    if not csv_files:
+        log.warning("No CSV files found in %s", folder)
+        return []
+
+    for path in csv_files:
+        try:
+            df = pd.read_csv(path, encoding="latin-1", dtype=str)
+            for col in df.columns:
+                for cell in df[col].dropna():
+                    seen.update(extract_ips_from_text(cell))
+            log.info("Processed %s — cumulative unique IPs: %d", path.name, len(seen))
+        except pd.errors.EmptyDataError:
+            log.warning("Skipping empty file: %s", path.name)
+        except Exception as exc:
+            log.error("Failed to read %s: %s", path.name, exc)
+
+    return sorted(seen)
+
+
+# ---------------------------------------------------------------------------
+# File Organisation
+# ---------------------------------------------------------------------------
+
+def organise_into_csv_subfolder(folder: Path) -> Path:
+    """
+    Move/copy all files in *folder* into a 'csv_only' subfolder.
+    Non-CSV files are copied with a .csv extension so they can be parsed.
+    Returns the path to the subfolder.
+    """
+    csv_folder = folder / "csv_only"
+    csv_folder.mkdir(exist_ok=True)
+
+    for item in folder.iterdir():
+        if not item.is_file() or item.parent == csv_folder:
+            continue
+        if item.suffix.lower() == ".csv":
+            dest = csv_folder / item.name
+            shutil.copy2(item, dest)
+            log.debug("Copied CSV: %s", item.name)
+        else:
+            dest = csv_folder / (item.stem + ".csv")
+            shutil.copy2(item, dest)
+            log.debug("Converted & copied: %s → %s", item.name, dest.name)
+
+    log.info("File organisation complete → %s", csv_folder)
+    return csv_folder
+
+
+# ---------------------------------------------------------------------------
+# AbuseIPDB API
+# ---------------------------------------------------------------------------
+
+def check_single_ip(
+    ip: str,
+    api_key: str,
+    max_age_days: int = 90,
+    session: Optional[requests.Session] = None,
+) -> Optional[dict]:
+    """Query AbuseIPDB for one IP. Returns the parsed JSON payload or None."""
+    requester = session or requests
+    try:
+        resp = requester.get(
+            BASE_URL,
+            params={"ipAddress": ip, "maxAgeInDays": max_age_days, "verbose": True},
+            headers={"Key": api_key, "Accept": "application/json"},
+            timeout=10,
+        )
+        resp.raise_for_status()
+        return resp.json()
+    except requests.exceptions.HTTPError as exc:
+        status = exc.response.status_code if exc.response else "?"
+        log.error("HTTP %s for IP %s", status, ip)
+    except requests.exceptions.Timeout:
+        log.error("Timeout for IP %s", ip)
+    except requests.exceptions.RequestException as exc:
+        log.error("Request error for IP %s: %s", ip, exc)
+    return None
+
+
+def check_ips_concurrently(
+    ip_addresses: list[str],
+    api_key: str,
+    max_age_days: int = 90,
+    workers: int = 10,
+) -> list[dict]:
+    """
+    Check a list of IPs against AbuseIPDB using a thread pool.
+    Returns only successful results.
+    """
+    results: list[dict] = []
+
+    with requests.Session() as session, ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = {
+            pool.submit(check_single_ip, ip, api_key, max_age_days, session): ip
+            for ip in ip_addresses
+        }
+        total = len(futures)
+        for i, future in enumerate(as_completed(futures), 1):
+            ip = futures[future]
+            result = future.result()
+            if result:
+                results.append(result)
+                score = result["data"]["abuseConfidenceScore"]
+                log.info("[%d/%d] %-18s  score=%d", i, total, ip, score)
+            else:
+                log.warning("[%d/%d] %-18s  FAILED", i, total, ip)
+
+    return results
+
+
+# ---------------------------------------------------------------------------
+# Excel Report
+# ---------------------------------------------------------------------------
+
+def _score_style(score: int) -> tuple[str, str]:
+    """Return (hex_color, label) for the given abuse score."""
+    if score <= 30:
+        return SCORE_COLORS["low"]
+    if score <= 70:
+        return SCORE_COLORS["medium"]
+    return SCORE_COLORS["high"]
+
+
+def _thin_border() -> Border:
+    side = Side(style="thin", color="DDDDDD")
+    return Border(left=side, right=side, top=side, bottom=side)
+
+
+def save_report_to_excel(results: list[dict], output_path: Path) -> None:
+    """Write a colour-coded Excel report and a summary sheet."""
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+
+    wb = Workbook()
+
+    # ── Detail sheet ────────────────────────────────────────────────────────
+    ws = wb.active
+    ws.title = "IP Report"
+
+    headers = [
+        "IP Address", "Abuse Score", "Risk Level",
+        "Total Reports", "Is Public", "Is Whitelisted", "Country Code",
+    ]
+    col_widths = [18, 14, 16, 14, 10, 14, 14]
+
+    # Header row
+    header_fill = PatternFill(start_color="1A1A2E", end_color="1A1A2E", fill_type="solid")
+    header_font = Font(bold=True, color="FFFFFF", name="Calibri", size=11)
+    for col_idx, (header, width) in enumerate(zip(headers, col_widths), 1):
+        cell = ws.cell(row=1, column=col_idx, value=header)
+        cell.fill = header_fill
+        cell.font = header_font
+        cell.alignment = Alignment(horizontal="center", vertical="center")
+        ws.column_dimensions[get_column_letter(col_idx)].width = width
+    ws.row_dimensions[1].height = 24
+
+    # Data rows
+    border = _thin_border()
+    for result in results:
+        d = result["data"]
+        score = d["abuseConfidenceScore"]
+        hex_color, risk_label = _score_style(score)
+        row = [
+            d["ipAddress"], score, risk_label,
+            d["totalReports"], d["isPublic"], d["isWhitelisted"], d.get("countryCode", "N/A"),
+        ]
+        ws.append(row)
+        row_idx = ws.max_row
+        score_fill = PatternFill(start_color=hex_color, end_color=hex_color, fill_type="solid")
+        for col_idx in range(1, len(headers) + 1):
+            cell = ws.cell(row=row_idx, column=col_idx)
+            if col_idx == 2:            # Score column gets the colour
+                cell.fill = score_fill
+                cell.font = Font(bold=True, name="Calibri")
+            cell.alignment = Alignment(horizontal="center")
+            cell.border = border
+
+    ws.freeze_panes = "A2"
+
+    # ── Summary sheet ────────────────────────────────────────────────────────
+    ws2 = wb.create_sheet("Summary")
+    total = len(results)
+    low    = sum(1 for r in results if r["data"]["abuseConfidenceScore"] <= 30)
+    medium = sum(1 for r in results if 31 <= r["data"]["abuseConfidenceScore"] <= 70)
+    high   = sum(1 for r in results if r["data"]["abuseConfidenceScore"] >= 71)
+
+    ws2.column_dimensions["A"].width = 22
+    ws2.column_dimensions["B"].width = 12
+
+    summary_rows = [
+        ("Total IPs Checked", total),
+        ("Low Risk  (0–30)",   low),
+        ("Medium Risk  (31–70)", medium),
+        ("High Risk  (71–100)", high),
+    ]
+    colors_summary = [None, SCORE_COLORS["low"][0], SCORE_COLORS["medium"][0], SCORE_COLORS["high"][0]]
+
+    for i, ((label, value), color) in enumerate(zip(summary_rows, colors_summary), 1):
+        a = ws2.cell(row=i, column=1, value=label)
+        b = ws2.cell(row=i, column=2, value=value)
+        a.font = b.font = Font(name="Calibri", bold=(i == 1))
+        a.alignment = b.alignment = Alignment(horizontal="center", vertical="center")
+        ws2.row_dimensions[i].height = 22
+        if color:
+            fill = PatternFill(start_color=color, end_color=color, fill_type="solid")
+            a.fill = b.fill = fill
+
+    # ── Legend ───────────────────────────────────────────────────────────────
+    ws2.append([])
+    ws2.append(["Legend"])
+    ws2["A6"].font = Font(bold=True, name="Calibri")
+    for row_offset, (key, (color, desc)) in enumerate(SCORE_COLORS.items(), 7):
+        cell_a = ws2.cell(row=row_offset, column=1, value=desc)
+        cell_a.fill = PatternFill(start_color=color, end_color=color, fill_type="solid")
+        cell_a.alignment = Alignment(horizontal="center")
+
+    wb.save(output_path)
+    log.info("Report saved → %s", output_path)
+    log.info("Summary: total=%d  low=%d  medium=%d  high=%d", total, low, medium, high)
+
+
+# ---------------------------------------------------------------------------
+# CLI & Main
+# ---------------------------------------------------------------------------
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Check IP addresses against AbuseIPDB and export an Excel report."
+    )
+    parser.add_argument("--input",   required=True, help="Folder containing log/CSV files")
+    parser.add_argument("--output",  required=True, help="Output folder for the Excel report")
+    parser.add_argument("--api-key", required=True, help="AbuseIPDB API key")
+    parser.add_argument("--sample",  type=int, default=100,  help="Max IPs to check (default: 100)")
+    parser.add_argument("--max-age", type=int, default=90,   help="Max report age in days (default: 90)")
+    parser.add_argument("--workers", type=int, default=10,   help="Concurrent API threads (default: 10)")
+    parser.add_argument("--all",     action="store_true",    help="Check ALL discovered IPs (ignores --sample)")
+    return parser.parse_args()
+
+
+def main() -> None:
+    args = parse_args()
+
+    input_folder  = Path(args.input).resolve()
+    output_folder = Path(args.output).resolve()
+
+    if not input_folder.is_dir():
+        log.error("Input folder not found: %s", input_folder)
+        return
+
+    # Step 1 – organise files
+    csv_folder = organise_into_csv_subfolder(input_folder)
+
+    # Step 2 – collect unique IPs
+    all_ips = collect_ips_from_folder(csv_folder)
+    if not all_ips:
+        log.error("No IP addresses found. Exiting.")
+        return
+    log.info("Discovered %d unique IP(s)", len(all_ips))
+
+    # Step 3 – sample (unless --all)
+    if args.all:
+        selected = all_ips
+    else:
+        selected = random.sample(all_ips, min(args.sample, len(all_ips)))
+    log.info("Checking %d IP(s)…", len(selected))
+
+    # Step 4 – query AbuseIPDB
+    results = check_ips_concurrently(
+        selected, args.api_key, max_age_days=args.max_age, workers=args.workers
+    )
+    if not results:
+        log.error("No results returned from API. Check your API key and connectivity.")
+        return
+
+    # Step 5 – save report
+    report_path = output_folder / "abuse_ip_report.xlsx"
+    save_report_to_excel(results, report_path)
+
+
+if __name__ == "__main__":
+    main()
